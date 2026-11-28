@@ -980,10 +980,10 @@ pub fn open_file(app: &CraftApp, installed: &Installed, paths: &Paths, file: &Pa
     process::open_with(Path::new(&installed.location), file).map_err(|e| format!("Couldn't open {}: {e}", app.name))
 }
 
-/// Opens `file` (a cloud working copy) in an installed app. On Linux the app starts as its Open
-/// button starts it, with the file as its argument; an app that is already running gets a
-/// second window of its own for it.
-#[cfg(target_os = "linux")]
+/// Opens `file` (a cloud working copy) in an installed app. On Linux and Windows the app starts
+/// as its Open button starts it, with the file as its argument; an app that is already running
+/// gets a second window of its own for it.
+#[cfg(not(target_os = "macos"))]
 pub fn open_file(app: &CraftApp, installed: &Installed, paths: &Paths, file: &Path) -> Result<(), String> {
     let cmd = app_command(app, installed, paths, &[file.as_os_str()])?;
     process::spawn_detached(cmd).map_err(|e| format!("Couldn't open {}: {e}", app.name))
@@ -1019,8 +1019,8 @@ pub fn open_live(
 /// Starts a new instance of an installed app for a live session: the command its Open button
 /// runs, with `--live-session <session>` and the working copy `file`. The returned process is
 /// the app itself (or the `flatpak` / `flatpak-spawn` process that waits for it), so it ends
-/// when the app quits.
-#[cfg(target_os = "linux")]
+/// when the app quits. Linux and Windows.
+#[cfg(not(target_os = "macos"))]
 pub fn open_live(
     app: &CraftApp,
     installed: &Installed,
@@ -1036,26 +1036,6 @@ pub fn open_live(
         .spawn()
         .map_err(|e| format!("Couldn't open {}: couldn't start it ({e})", app.name))?;
     Ok(Box::new(child))
-}
-
-/// Starts an app for a live session: not on this system yet.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn open_live(
-    app: &CraftApp,
-    installed: &Installed,
-    paths: &Paths,
-    session: &Path,
-    file: &Path,
-) -> Result<Box<dyn crate::cloud::LiveProcess>, String> {
-    let _ = (app, installed, paths, session, file);
-    Err("Live editing isn't supported on this system yet".to_string())
-}
-
-/// Opens `file` (a cloud working copy) in an installed app: not on this system yet.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn open_file(app: &CraftApp, installed: &Installed, paths: &Paths, file: &Path) -> Result<(), String> {
-    let _ = (app, installed, paths, file);
-    Err("Opening from the cloud isn't supported on this system yet".to_string())
 }
 
 /// Whether `location` names a program that is really there. Only a full path counts: detection

@@ -255,7 +255,7 @@ type Cloud = CloudService<craft_suite_account::Keychain, Transport>;
 
 /// Whether a cloud file can be opened in its app on this system (`install::open_file` and
 /// `install::open_live`).
-const CLOUD_OPENS_HERE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+const CLOUD_OPENS_HERE: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
 
 /// Opens a cloud working copy in the installed catalog app `app`.
 fn open_in_app(shared: &Shared, paths: &Paths, app: &str, file: &std::path::Path) -> Result<(), String> {
