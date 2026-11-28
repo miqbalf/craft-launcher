@@ -994,13 +994,23 @@ pub fn open_file(app: &CraftApp, installed: &Installed, paths: &Paths, file: &Pa
 /// so an app that is already running opens it too). Elsewhere the app starts as its Open button
 /// starts it ([`launch`]), with the file as its argument.
 pub fn open_local(app: &CraftApp, installed: &Installed, paths: &Paths, file: &Path) -> Result<(), String> {
-    if cfg!(target_os = "macos") { open_file(app, installed, paths, file) } else { launch(app, installed, paths, &[file.to_string_lossy().into_owned()]) }
+    if cfg!(target_os = "macos") {
+        open_file(app, installed, paths, file)
+    } else {
+        launch(app, installed, paths, &[file.to_string_lossy().into_owned()])
+    }
 }
 
 /// Starts a new instance of an installed app for a live session: `--live-session <session>`
 /// and the working copy `file`. The returned process ends when the app quits.
 #[cfg(target_os = "macos")]
-pub fn open_live(app: &CraftApp, installed: &Installed, paths: &Paths, session: &Path, file: &Path) -> Result<Box<dyn crate::cloud::LiveProcess>, String> {
+pub fn open_live(
+    app: &CraftApp,
+    installed: &Installed,
+    paths: &Paths,
+    session: &Path,
+    file: &Path,
+) -> Result<Box<dyn crate::cloud::LiveProcess>, String> {
     let _ = paths;
     let child = process::open_live_with(Path::new(&installed.location), session, file).map_err(|e| format!("Couldn't open {}: {e}", app.name))?;
     Ok(Box::new(child))
@@ -1011,7 +1021,13 @@ pub fn open_live(app: &CraftApp, installed: &Installed, paths: &Paths, session: 
 /// the app itself (or the `flatpak` / `flatpak-spawn` process that waits for it), so it ends
 /// when the app quits.
 #[cfg(target_os = "linux")]
-pub fn open_live(app: &CraftApp, installed: &Installed, paths: &Paths, session: &Path, file: &Path) -> Result<Box<dyn crate::cloud::LiveProcess>, String> {
+pub fn open_live(
+    app: &CraftApp,
+    installed: &Installed,
+    paths: &Paths,
+    session: &Path,
+    file: &Path,
+) -> Result<Box<dyn crate::cloud::LiveProcess>, String> {
     let mut cmd = app_command(app, installed, paths, &[std::ffi::OsStr::new("--live-session"), session.as_os_str(), file.as_os_str()])?;
     let child = cmd
         .stdin(std::process::Stdio::null())
@@ -1024,7 +1040,13 @@ pub fn open_live(app: &CraftApp, installed: &Installed, paths: &Paths, session: 
 
 /// Starts an app for a live session: not on this system yet.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn open_live(app: &CraftApp, installed: &Installed, paths: &Paths, session: &Path, file: &Path) -> Result<Box<dyn crate::cloud::LiveProcess>, String> {
+pub fn open_live(
+    app: &CraftApp,
+    installed: &Installed,
+    paths: &Paths,
+    session: &Path,
+    file: &Path,
+) -> Result<Box<dyn crate::cloud::LiveProcess>, String> {
     let _ = (app, installed, paths, session, file);
     Err("Live editing isn't supported on this system yet".to_string())
 }
