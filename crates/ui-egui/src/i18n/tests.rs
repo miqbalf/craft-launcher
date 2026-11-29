@@ -621,21 +621,26 @@ fn system_font_covers_georgian_in_every_ui_family() {
 #[test]
 fn language_labels_come_from_the_registry() {
     use crate::settings::Settings;
+    // The UI language is passed in: the process-wide current language is shared with tests that
+    // drive a whole launcher, and one of them draws Simplified Chinese (CI run 46164067354 read
+    // "跟随系统" here for "Auto").
     for lang in Lang::all().filter(|l| !l.needs_cjk_font()) {
-        assert_eq!(Settings::language_label(lang.code(), None), lang.name());
+        assert_eq!(Settings::language_label_in(Lang::EN, lang.code(), None), lang.name());
     }
     // A CJK language is named in English, and its own name is added only while its face is the one
     // in the font stack: no other face draws it.
-    assert_eq!(Settings::language_label(Lang::ZH_CN.code(), None), "Simplified Chinese");
-    assert_eq!(Settings::language_label(Lang::ZH_CN.code(), Some(Lang::ZH_CN)), "Simplified Chinese (简体中文)");
-    assert_eq!(Settings::language_label(Lang::ZH_TW.code(), None), "Traditional Chinese (Taiwan)");
-    assert_eq!(Settings::language_label(Lang::ZH_TW.code(), Some(Lang::ZH_TW)), "Traditional Chinese (Taiwan) (繁體中文)");
-    assert_eq!(Settings::language_label(Lang::JA.code(), Some(Lang::ZH_CN)), "Japanese");
-    assert_eq!(Settings::language_label(Lang::JA.code(), Some(Lang::JA)), "Japanese (日本語)");
-    assert_eq!(Settings::language_label(Lang::KA.code(), None), "Georgian");
-    assert_eq!(Settings::language_label(Lang::KA.code(), Some(Lang::KA)), "Georgian (ქართული)");
-    assert_eq!(Settings::language_label(Settings::LANGUAGE_AUTO, None), "Auto");
-    assert_eq!(Settings::language_label("xx", None), "Auto");
+    assert_eq!(Settings::language_label_in(Lang::EN, Lang::ZH_CN.code(), None), "Simplified Chinese");
+    assert_eq!(Settings::language_label_in(Lang::EN, Lang::ZH_CN.code(), Some(Lang::ZH_CN)), "Simplified Chinese (简体中文)");
+    assert_eq!(Settings::language_label_in(Lang::EN, Lang::ZH_TW.code(), None), "Traditional Chinese (Taiwan)");
+    assert_eq!(Settings::language_label_in(Lang::EN, Lang::ZH_TW.code(), Some(Lang::ZH_TW)), "Traditional Chinese (Taiwan) (繁體中文)");
+    assert_eq!(Settings::language_label_in(Lang::EN, Lang::JA.code(), Some(Lang::ZH_CN)), "Japanese");
+    assert_eq!(Settings::language_label_in(Lang::EN, Lang::JA.code(), Some(Lang::JA)), "Japanese (日本語)");
+    assert_eq!(Settings::language_label_in(Lang::EN, Lang::KA.code(), None), "Georgian");
+    assert_eq!(Settings::language_label_in(Lang::EN, Lang::KA.code(), Some(Lang::KA)), "Georgian (ქართული)");
+    assert_eq!(Settings::language_label_in(Lang::EN, Settings::LANGUAGE_AUTO, None), "Auto");
+    assert_eq!(Settings::language_label_in(Lang::EN, "xx", None), "Auto");
+    assert_eq!(Settings::language_label_in(Lang::ZH_CN, Settings::LANGUAGE_AUTO, None), tr(Lang::ZH_CN, "Auto"));
+    assert_ne!(tr(Lang::ZH_CN, "Auto"), "Auto");
 }
 
 // The parser.

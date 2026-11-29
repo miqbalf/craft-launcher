@@ -216,11 +216,17 @@ impl Settings {
     /// that language (no other face draws it); "Auto" for `auto` and unknown codes, like
     /// [`Lang::from_pref`](crate::i18n::Lang::from_pref).
     pub fn language_label(code: &str, installed: Option<crate::i18n::Lang>) -> String {
+        Self::language_label_in(crate::i18n::current(), code, installed)
+    }
+
+    /// [`Settings::language_label`] with "Auto" translated into `ui`, the language the UI is drawn
+    /// in, instead of the process-wide current language (which other threads may set).
+    pub fn language_label_in(ui: crate::i18n::Lang, code: &str, installed: Option<crate::i18n::Lang>) -> String {
         match crate::i18n::Lang::from_code(code) {
             Some(lang) if lang.needs_cjk_font() && installed == Some(lang) => format!("{} ({})", lang.english_name(), lang.name()),
             Some(lang) if lang.needs_cjk_font() => lang.english_name().to_string(),
             Some(lang) => lang.name().to_string(),
-            None => t("Auto").to_string(),
+            None => crate::i18n::tr(ui, "Auto").to_string(),
         }
     }
 }

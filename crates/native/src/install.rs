@@ -3476,13 +3476,15 @@ mod tests {
         let paths = Paths::under(dir.path());
         let bin = paths.apps().join("gridcraft/bin/gridcraft");
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        // Writes its arguments and its HOME, then runs until the test lets it quit.
+        // Writes its arguments and its HOME, then runs until the test lets it quit, or until the
+        // test's temporary folder is gone: the checked-out copy's process can miss `quit` before
+        // the folder is dropped, and it must not outlive the test (an orphan kept a build lock).
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
         std::fs::write(
             &bin,
             format!(
-                "#!/bin/sh\nn=$(date +%s%N)\nprintf '%s\\n' \"$HOME\" \"$@\" > {o}/$n.tmp && mv {o}/$n.tmp {o}/$n.args\nwhile [ ! -e {o}/quit ]; do sleep 0.05; done\n",
+                "#!/bin/sh\nn=$(date +%s%N)\nprintf '%s\\n' \"$HOME\" \"$@\" > {o}/$n.tmp && mv {o}/$n.tmp {o}/$n.args\nwhile [ ! -e {o}/quit ] && [ -d {o} ]; do sleep 0.05; done\n",
                 o = out.display()
             ),
         )
