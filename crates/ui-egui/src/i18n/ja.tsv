@@ -584,6 +584,10 @@ anicraft	Classic tweens with eight easing presets and custom ease curves, plus s
 	Stop tracking	Stop tracking
 	No Craft app opens this kind of file yet.	No Craft app opens this kind of file yet.
 	Opening files from the cloud isn't supported on this system yet.	Opening files from the cloud isn't supported on this system yet.
+	This link can't be opened.	This link can't be opened.
+	Sign in to your cloud to open {name}.	Sign in to your cloud to open {name}.
+	{name} is on {server}, not on the server you're connected to. Nothing was opened.	{name} is on {server}, not on the server you're connected to. Nothing was opened.
+	{name} wasn't found in your cloud.	{name} wasn't found in your cloud.
 	Results in this folder only	Results in this folder only
 	Show kept files	Show kept files
 	Backups and copies kept when you stopped tracking a file, on this computer	Backups and copies kept when you stopped tracking a file, on this computer

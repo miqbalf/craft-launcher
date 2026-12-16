@@ -7,7 +7,8 @@
 //! Craft app opens yet is shown but can't be opened.
 
 use artcraft_launcher_core::cloud::{
-    CloudAccount, CloudEntry, ConflictChoice, SEARCH_PATH, SHARED_PATH, SIGN_IN_EXPIRED, SyncStatus, app_for, normalize_server,
+    CloudAccount, CloudEntry, ConflictChoice, OpenLink, SEARCH_PATH, SHARED_PATH, SIGN_IN_EXPIRED, SyncStatus, app_for, folder_of, normalize_server,
+    parse_open_link, same_server,
 };
 use artcraft_launcher_core::protocol::{Command, Event};
 use egui::{Color32, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
@@ -65,6 +66,14 @@ impl Listing {
     }
 }
 
+/// A file a browser link asked to open, waiting for what opening it needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingLink {
+    pub link: OpenLink,
+    /// Its folder has been asked for: the file opens from that listing, as a click on it would.
+    pub listed: bool,
+}
+
 /// The Cloud page's state, fed by the backend's `Event::Cloud*`.
 #[derive(Debug, Default)]
 pub(crate) struct CloudState {
@@ -91,6 +100,8 @@ pub(crate) struct CloudState {
     pub focus_dialog: bool,
     /// The next listing drawn puts focus on its first row (after the user moved to a folder).
     pub focus_first_row: bool,
+    /// A file a browser link asked to open, until it is opened or refused.
+    pub link: Option<PendingLink>,
 }
 
 /// How long a change stays in the live region.
@@ -447,6 +458,96 @@ impl LauncherUi {
         self.act_command(Command::CloudSearch { query });
     }
 
+    /// Opens the cloud file a browser link names (`udincraft://open?server=…&path=…`), as a click
+    /// on it on the Cloud page would, and shows the Cloud page. The link must be for the connected
+    /// account's server and name a file a Craft app opens; otherwise the page says why and
+    /// nothing opens. Without an account the page asks the user to sign in, and the file opens
+    /// once they have.
+    pub fn open_cloud_link(&mut self, link: &str) {
+        if !self.cloud_available() {
+            return;
+        }
+        self.page = Page::Cloud;
+        match parse_open_link(link) {
+            Some(link) => {
+                if self.cloud.account.is_none() {
+                    self.announce(fmt(tl!("Sign in to your cloud to open {name}."), &[("name", file_name(&link.path))]));
+                }
+                self.cloud.link = Some(PendingLink { link, listed: false });
+                self.drive_cloud_link();
+            }
+            None => self.refuse_link(tl!("This link can't be opened.").to_string()),
+        }
+    }
+
+    /// Takes the file a browser link asked for one step further: waits for an account, checks
+    /// the server and the kind of file, lists its folder, then opens it from that listing.
+    /// Runs on every pass of [`LauncherUi::logic`], with or without a window.
+    pub(crate) fn drive_cloud_link(&mut self) {
+        let Some(PendingLink { link, listed }) = self.cloud.link.clone() else { return };
+        let name = file_name(&link.path).to_string();
+        // Until there is an account, the connect form asks the user to sign in.
+        let Some(account) = &self.cloud.account else { return };
+        if !same_server(&link.server, &account.server) {
+            let text = fmt(
+                tl!("{name} is on {server}, not on the server you're connected to. Nothing was opened."),
+                &[("name", &name), ("server", host_of(&link.server))],
+            );
+            return self.refuse_link(text);
+        }
+        let Some(app) = app_for(&name) else { return self.refuse_link(tl!("No Craft app opens this kind of file yet.").to_string()) };
+        if !self.caps.open_cloud_files {
+            return self.refuse_link(tl!("Opening files from the cloud isn't supported on this system yet.").to_string());
+        }
+        let folder = folder_of(&link.path).to_string();
+        if !listed {
+            if let Some(pending) = self.cloud.link.as_mut() {
+                pending.listed = true;
+            }
+            self.cloud.view = View::Files;
+            self.cloud.folder.clone_from(&folder);
+            self.settings.cloud_folder.clone_from(&folder);
+            self.cloud.listing = Some(Listing::asked(&folder));
+            self.send(Command::CloudList { path: folder });
+            return;
+        }
+        let Some(listing) = self.cloud.listing.as_ref().filter(|l| l.key == folder) else {
+            // The user went somewhere else meanwhile.
+            self.cloud.link = None;
+            return;
+        };
+        let entry = match &listing.entries {
+            None => return,
+            // The page already says why the folder didn't list.
+            Some(Err(_)) => {
+                self.cloud.link = None;
+                return;
+            }
+            Some(Ok(entries)) => entries.iter().find(|e| !e.is_dir && e.path.trim_end_matches('/') == link.path).cloned(),
+        };
+        let Some(entry) = entry else {
+            return self.refuse_link(fmt(tl!("{name} wasn't found in your cloud."), &[("name", &name)]));
+        };
+        if self.entry(app).is_some_and(|e| !e.detected) {
+            // Still looking for the installed apps.
+            return;
+        }
+        if !self.is_installed(app) {
+            let text = fmt(tl!("{app} isn't installed. Install it to open this file."), &[("app", &self.app_name(app))]);
+            return self.refuse_link(text);
+        }
+        self.cloud.link = None;
+        // As a click on the row: a file this user may not change opens read-only.
+        self.send(Command::CloudOpen { path: entry.path, app: Some(app.to_string()), read_only: !entry.writable });
+    }
+
+    /// Drops the waiting link and says why it opened nothing.
+    fn refuse_link(&mut self, text: String) {
+        self.cloud.link = None;
+        self.announce(text.clone());
+        self.toast(text, true);
+    }
+
     /// Opens the file `entry` in `app` (already known to be installed).
     fn open_entry(&mut self, entry: &CloudEntry, app: &str, read_only: bool) {
         self.act_command(Command::CloudOpen { path: entry.path.clone(), app: Some(app.to_string()), read_only });
@@ -508,6 +609,11 @@ impl LauncherUi {
         ui.add_space(6.0);
         ui.label(RichText::new(tl!("Cloud files: open your Nextcloud files in the Craft apps. Saves go back to your server, and a newer version saved by someone else is never replaced without asking you.")).color(t.muted));
         ui.add_space(18.0);
+        if let Some(pending) = &self.cloud.link {
+            let text = fmt(tl!("Sign in to your cloud to open {name}."), &[("name", file_name(&pending.link.path))]);
+            ui.add(egui::Label::new(RichText::new(text).color(t.ink_strong)).wrap());
+            ui.add_space(12.0);
+        }
         if self.cloud.waiting {
             self.sign_in_waiting(ui, t);
             return;

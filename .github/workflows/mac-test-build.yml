@@ -10,7 +10,7 @@ name: Mac test build
 on:
   workflow_dispatch:
   push:
-    branches: [feat/nextcloud-cloud-files]
+    branches: [feat/nextcloud-cloud-files, feat/open-from-browser]
     paths-ignore:
       - packaging/macos/set-craft-defaults.sh
       - .github/scripts/**

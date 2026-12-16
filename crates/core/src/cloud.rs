@@ -152,6 +152,90 @@ pub struct CloudAccount {
     pub display: String,
 }
 
+/// A file the browser asked the launcher to open: `udincraft://open?server=…&path=…`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenLink {
+    /// The server's address, normalized as [`normalize_server`] does.
+    pub server: String,
+    /// The file's absolute path in the user's cloud, as the Cloud page lists it.
+    pub path: String,
+}
+
+/// How a browser link to a cloud file starts. Links for anything else are ignored.
+pub const OPEN_LINK_PREFIX: &str = "udincraft://open?";
+
+/// Reads a `udincraft://open?server=<percent-encoded>&path=<percent-encoded>` link.
+///
+/// `None` for any other link, a link with a missing, repeated or badly encoded value, a server
+/// address [`normalize_server`] refuses, or a path that isn't absolute, names a folder, has a `.`
+/// or `..` segment, or holds a control character (NUL, newline). Which app opens the file is not
+/// checked here: the caller decides that as the Cloud page does.
+pub fn parse_open_link(link: &str) -> Option<OpenLink> {
+    let query = strip_prefix_ci(link.trim(), OPEN_LINK_PREFIX)?;
+    let (mut server, mut path) = (None, None);
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=')?;
+        let slot = match key {
+            "server" => &mut server,
+            "path" => &mut path,
+            _ => continue,
+        };
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(percent_decode(value)?);
+    }
+    let server = normalize_server(&server?).ok()?;
+    let path = path?;
+    let safe =
+        path.starts_with('/') && !path.ends_with('/') && !path.chars().any(char::is_control) && !path.split('/').any(|seg| seg == ".." || seg == ".");
+    safe.then_some(OpenLink { server, path })
+}
+
+/// Decodes `%XX` escapes; `None` for a broken escape or text that isn't UTF-8. A `+` stays a `+`.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether a link's server (normalized) is the connected account's server. The scheme and host
+/// are compared without regard to letter case. A link that names only the origin
+/// (`https://host`) also matches an account on a server in a folder of that origin.
+pub fn same_server(link_server: &str, account_server: &str) -> bool {
+    fn split(server: &str) -> (String, &str) {
+        let after_scheme = server.find("://").map_or(0, |i| i + 3);
+        let end = server[after_scheme..].find('/').map_or(server.len(), |i| after_scheme + i);
+        (server[..end].to_ascii_lowercase(), &server[end..])
+    }
+    let (link_origin, link_path) = split(link_server);
+    let (account_origin, account_path) = split(account_server);
+    link_origin == account_origin && (link_path == account_path || link_path.is_empty())
+}
+
+/// The folder that holds the file at `path`, as the Cloud page names folders: `/` at the top,
+/// else without a trailing slash.
+pub fn folder_of(path: &str) -> &str {
+    match path.trim_end_matches('/').rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => &path[..i],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +268,64 @@ mod tests {
         assert_eq!(app_for("y.odp"), Some("deckcraft"));
         assert_eq!(app_for("photo.jpg"), None);
         assert_eq!(app_for("noext"), None);
+    }
+
+    #[test]
+    fn an_open_link_gives_its_server_and_path() {
+        let link = parse_open_link("udincraft://open?server=https%3A%2F%2Fcloud.example.com&path=%2FDocs%2FQ3%20plan.docx").unwrap();
+        assert_eq!(link.server, "https://cloud.example.com");
+        assert_eq!(link.path, "/Docs/Q3 plan.docx");
+        // Every byte escaped (what the macOS helper sends), any order, UTF-8 names.
+        let link = parse_open_link("udincraft://open?path=%2f%c3%a9t%c3%a9.xlsx&server=%68%74%74%70%73%3a%2f%2f%63%6c%6f%75%64").unwrap();
+        assert_eq!((link.server.as_str(), link.path.as_str()), ("https://cloud", "/été.xlsx"));
+        assert_eq!(parse_open_link("udincraft://open?server=cloud.example.com&path=/a+b.pdf").map(|l| l.path), Some("/a+b.pdf".to_string()));
+    }
+
+    #[test]
+    fn unusable_open_links_are_refused() {
+        let ok = "udincraft://open?server=https%3A%2F%2Fcloud&path=%2Fa.docx";
+        assert!(parse_open_link(ok).is_some());
+        for bad in [
+            "udincraft://talk?token=abc",
+            "udincraft://file?server=https%3A%2F%2Fcloud&path=%2Fa.docx",
+            "https://cloud/index.php/apps/files",
+            "udincraft://open?server=https%3A%2F%2Fcloud",
+            "udincraft://open?path=%2Fa.docx",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=%2Fa.docx&path=%2Fb.docx",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=%2Fa%ZZ.docx",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=%2Fa%2",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=%FF%FE.docx",
+            "udincraft://open?server=http%3A%2F%2Fcloud&path=%2Fa.docx",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=a.docx",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=%2Fa%2F..%2Fb.docx",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=%2F..",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=%2F.%2Fa.docx",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=%2Fa%00.docx",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=%2Fa%0A.docx",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=%2Fa%0D.docx",
+            "udincraft://open?server=https%3A%2F%2Fcloud&path=%2FDocs%2F",
+            "udincraft://open?server&path=%2Fa.docx",
+        ] {
+            assert_eq!(parse_open_link(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_link_matches_only_its_own_server() {
+        assert!(same_server("https://cloud.example.com", "https://cloud.example.com"));
+        assert!(same_server("https://Cloud.Example.com", "https://cloud.example.com"));
+        assert!(same_server("https://host", "https://host/nextcloud"));
+        assert!(same_server("https://host/nextcloud", "https://host/nextcloud"));
+        assert!(!same_server("https://host/other", "https://host/nextcloud"));
+        assert!(!same_server("https://evil.example.com", "https://cloud.example.com"));
+        assert!(!same_server("https://cloud.example.com.evil", "https://cloud.example.com"));
+        assert!(!same_server("https://cloud.example.com:8443", "https://cloud.example.com"));
+        assert!(!same_server("http://localhost", "https://localhost"));
+    }
+
+    #[test]
+    fn a_files_folder_is_named_as_the_cloud_page_names_folders() {
+        assert_eq!(folder_of("/a.docx"), "/");
+        assert_eq!(folder_of("/Docs/Team/a.docx"), "/Docs/Team");
     }
 }

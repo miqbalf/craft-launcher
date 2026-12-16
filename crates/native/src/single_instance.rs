@@ -12,6 +12,13 @@
 //! - the running one is from before this handshake (0.1.3 or older) and closes without an
 //!   answer: it can't be asked to quit, so the newcomer starts anyway.
 //!
+//! A start given a link to a cloud file (`udincraft://open?…`, from the browser) passes it on to
+//! a running launcher of the same version or newer: after the running one's `running` answer it
+//! sends `open <link>`. The running one reads that line only from a newcomer that answered its
+//! challenge with this account's token, so no other local program can make it open anything.
+//! A running launcher from before this reads no such line and only shows its window. When the
+//! newcomer takes over instead, it keeps the link and opens it itself.
+//!
 //! Launchers from before the handshake send a bare `show`, which is still understood. The worst
 //! another local program can do with any of this is bring the window forward.
 //!
@@ -64,8 +71,12 @@ const AUTH: &str = "artcraft-launcher:auth ";
 const RUNNING: &str = "artcraft-launcher:running ";
 /// How long a newer start waits for the old one to quit and free the port.
 const TAKE_OVER_WITHIN: Duration = Duration::from_secs(10);
+/// `open <link>`: a proven newcomer passes on the cloud-file link it was started with.
+const OPEN: &str = "artcraft-launcher:open ";
 /// How large a greeting or challenge-response line may be.
 const MAX_GREETING: usize = 256;
+/// How large an `open` line may be: a long path with every byte percent-encoded still fits.
+const MAX_OPEN: usize = 16 * 1024;
 
 /// A per-user secret that proves a hello comes from this OS account.
 ///
@@ -120,10 +131,14 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// What another start asks of the running launcher.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     /// Bring the window forward.
     Show,
+    /// Bring the window forward and open this cloud-file link (`udincraft://open?…`), as the
+    /// launcher would if it had been started with it. Only a newcomer that proved it holds this
+    /// account's token can ask this; the link still has to be checked like any other.
+    Open(String),
     /// A newer launcher is starting: quit so it can take over (or show the window when quitting
     /// now would cut short an install).
     Replace,
@@ -189,15 +204,17 @@ fn is_wsl_kernel(release: &str) -> bool {
     release.to_ascii_lowercase().contains("microsoft")
 }
 
-/// Claims the instance; `wake` is set later (the UI context doesn't exist yet).
-pub fn claim(wake: Wake) -> Instance {
+/// Claims the instance; `wake` is set later (the UI context doesn't exist yet). `open` is the
+/// cloud-file link this start was given, passed on when another launcher keeps running; when this
+/// one becomes the primary, the caller opens it itself.
+pub fn claim(wake: Wake, open: Option<&str>) -> Instance {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port()));
     let ours = ours();
     let token = token();
     if let Ok(listener) = TcpListener::bind(addr) {
         return Instance::Primary(listen(listener, ours, token, wake));
     }
-    match ask(addr, ours.as_ref(), token.as_deref()) {
+    match ask(addr, ours.as_ref(), token.as_deref(), open) {
         Ok(Answer::Defer) => Instance::Secondary,
         Ok(Answer::TakeOver { proven }) => {
             let deadline = Instant::now() + TAKE_OVER_WITHIN;
@@ -210,6 +227,9 @@ pub fn claim(wake: Wake) -> Instance {
             if proven && holder_proves_itself(addr, ours.as_ref(), token.as_deref()) {
                 // It stayed (busy installing) and showed its window instead. The proof is asked
                 // again because the proven launcher may have quit and something else taken the port.
+                if open.is_some() {
+                    log::warn!("a busy older udinCraft Launcher kept running; the cloud file link wasn't passed on");
+                }
                 Instance::Secondary
             } else {
                 log::warn!("whatever holds the launcher's port didn't prove it is udinCraft Launcher and kept the port; starting anyway");
@@ -242,7 +262,7 @@ fn holder_proves_itself(addr: SocketAddr, ours: Option<&Version>, token: Option<
     if stream.write_all(format!("{HELLO}{ours} {client_nonce}\n").as_bytes()).is_err() {
         return false;
     }
-    let reply = read_message(&mut stream);
+    let reply = read_message(&mut stream, MAX_GREETING);
     let proven =
         std::str::from_utf8(&reply).ok().and_then(|r| r.trim().strip_prefix(CHALLENGE)).is_some_and(|rest| server_proved(rest, tok, &client_nonce));
     let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -301,12 +321,12 @@ fn listen(listener: TcpListener, ours: Option<Version>, token: Option<String>, w
     rx
 }
 
-/// Reads a line or message up to `\n` or EOF, at most [`MAX_GREETING`] bytes and one second in total.
-fn read_message(stream: &mut TcpStream) -> Vec<u8> {
+/// Reads a line or message up to `\n` or EOF, at most `max` bytes and one second in total.
+fn read_message(stream: &mut TcpStream, max: usize) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut message = Vec::new();
     let mut byte = [0u8; 1];
-    while message.len() < MAX_GREETING {
+    while message.len() < max {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
             break;
@@ -334,7 +354,7 @@ fn read_message(stream: &mut TcpStream) -> Vec<u8> {
 fn handle_incoming(stream: &mut TcpStream, ours: Option<&Version>, token: Option<&str>) -> Option<Request> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    let message = read_message(stream);
+    let message = read_message(stream, MAX_GREETING);
     if message.is_empty() {
         return None;
     }
@@ -370,33 +390,50 @@ fn handle_incoming(stream: &mut TcpStream, ours: Option<&Version>, token: Option
         return None;
     }
 
-    let auth_msg = read_message(stream);
+    let auth_msg = read_message(stream, MAX_GREETING);
     let auth_text = std::str::from_utf8(&auth_msg).unwrap_or("");
     let client_proof = auth_text.strip_prefix(AUTH).map(str::trim).unwrap_or("");
     let expected_client_proof = compute_proof("client", ours_token, client_nonce, &server_nonce);
 
     let _ = stream.write_all(reply_running.as_bytes());
 
-    if newer && constant_time_eq(client_proof, &expected_client_proof) { Some(Request::Replace) } else { Some(Request::Show) }
+    if !constant_time_eq(client_proof, &expected_client_proof) {
+        return Some(Request::Show);
+    }
+    if newer {
+        return Some(Request::Replace);
+    }
+    // A proven newcomer that steps aside may pass on its link. One from before this sends
+    // nothing and hangs up, which ends the read at once.
+    Some(read_open(stream).map_or(Request::Show, Request::Open))
 }
 
-/// The new start's side: says hello to whatever holds the port and reads the answer.
-fn ask(addr: SocketAddr, ours: Option<&Version>, token: Option<&str>) -> std::io::Result<Answer> {
+/// The link of an `open <link>` line, if the newcomer sends one. A link is one line of printable
+/// text: anything else is dropped (and the window is still shown).
+fn read_open(stream: &mut TcpStream) -> Option<String> {
+    let line = String::from_utf8(read_message(stream, MAX_OPEN)).ok()?;
+    let link = line.strip_prefix(OPEN)?.trim();
+    (!link.is_empty() && !link.chars().any(char::is_control)).then(|| link.to_string())
+}
+
+/// The new start's side: says hello to whatever holds the port and reads the answer. `open` is
+/// passed on only to a launcher that proved itself and stays (see [`ask_once`]).
+fn ask(addr: SocketAddr, ours: Option<&Version>, token: Option<&str>, open: Option<&str>) -> std::io::Result<Answer> {
     let Some(ours) = ours else {
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
         stream.write_all(SHOW)?;
         return Ok(Answer::Defer);
     };
-    let answer = ask_once(addr, ours, token, true)?;
+    let answer = ask_once(addr, ours, token, true, open)?;
     // Older running copies (0.1.4 to 0.6.1) hang up when a space follows the version.
     // Retry once without client nonce so an upgrade over such a copy still replaces it.
     if matches!(answer, Answer::Legacy) {
-        return ask_once(addr, ours, token, false);
+        return ask_once(addr, ours, token, false, None);
     }
     Ok(answer)
 }
 
-fn ask_once(addr: SocketAddr, ours: &Version, token: Option<&str>, with_nonce: bool) -> std::io::Result<Answer> {
+fn ask_once(addr: SocketAddr, ours: &Version, token: Option<&str>, with_nonce: bool, open: Option<&str>) -> std::io::Result<Answer> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
@@ -408,7 +445,7 @@ fn ask_once(addr: SocketAddr, ours: &Version, token: Option<&str>, with_nonce: b
     };
     stream.write_all(greeting.as_bytes())?;
 
-    let reply = read_message(&mut stream);
+    let reply = read_message(&mut stream, MAX_GREETING);
     if reply.is_empty() {
         return Ok(Answer::Legacy);
     }
@@ -434,8 +471,16 @@ fn ask_once(addr: SocketAddr, ours: &Version, token: Option<&str>, with_nonce: b
         let auth_msg = format!("{AUTH}{client_proof}\n");
         stream.write_all(auth_msg.as_bytes())?;
 
-        let final_reply = read_message(&mut stream);
-        return Ok(verdict(&final_reply, ours, true));
+        let final_reply = read_message(&mut stream, MAX_GREETING);
+        let answer = verdict(&final_reply, ours, true);
+        // Only to the proven launcher that stays: one line, so a link can't carry another.
+        if answer == Answer::Defer
+            && let Some(link) = open.filter(|l| !l.is_empty() && l.len() + OPEN.len() < MAX_OPEN && !l.chars().any(char::is_control))
+            && let Err(e) = stream.write_all(format!("{OPEN}{link}\n").as_bytes())
+        {
+            log::warn!("couldn't pass the cloud file link on to the running udinCraft Launcher: {e}");
+        }
+        return Ok(answer);
     }
 
     Ok(verdict(&reply, ours, false))
@@ -465,6 +510,7 @@ mod tests {
     }
 
     const TOK: &str = "deadbeefcafef00d";
+    const LINK: &str = "udincraft://open?server=https%3A%2F%2Fcloud&path=%2Fa.docx";
 
     /// A primary on a free loopback port, as version `running`, authenticating with [`TOK`].
     fn primary(running: &str) -> (SocketAddr, Receiver<Request>) {
@@ -480,7 +526,7 @@ mod tests {
     #[test]
     fn a_newer_start_replaces_an_older_running_launcher() {
         let (addr, rx) = primary("0.1.0");
-        assert_eq!(ask(addr, Some(&v("0.1.2")), Some(TOK)).ok(), Some(Answer::TakeOver { proven: true }));
+        assert_eq!(ask(addr, Some(&v("0.1.2")), Some(TOK), None).ok(), Some(Answer::TakeOver { proven: true }));
         assert_eq!(next(&rx), Request::Replace);
     }
 
@@ -517,7 +563,7 @@ mod tests {
         });
 
         let secret = "super-secret-persistent-bearer-token";
-        let _ = ask(addr, Some(&v("0.1.2")), Some(secret));
+        let _ = ask(addr, Some(&v("0.1.2")), Some(secret), None);
         let wire_bytes = handle.join().unwrap();
         let wire_str = String::from_utf8_lossy(&wire_bytes);
         assert!(!wire_str.contains(secret), "bearer token must never be sent in the clear");
@@ -530,14 +576,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let _ = read_message(&mut stream);
+            let _ = read_message(&mut stream, MAX_GREETING);
             // Rogue server sends fake challenge with forged proof
             let _ = stream.write_all(b"artcraft-launcher:challenge fake-nonce forged-proof\n");
             let mut next = [0u8; 128];
             stream.read(&mut next).unwrap_or(0)
         });
 
-        let ans = ask(addr, Some(&v("0.1.2")), Some(TOK)).unwrap();
+        let ans = ask(addr, Some(&v("0.1.2")), Some(TOK), Some(LINK)).unwrap();
         assert_eq!(ans, Answer::Unrelated, "a peer that fails the proof must not make us exit");
         let bytes_received = handle.join().unwrap();
         assert_eq!(bytes_received, 0, "client must immediately disconnect and send no auth proof");
@@ -556,13 +602,13 @@ mod tests {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.write_all(format!("{HELLO}9.9.9 {fake_client_nonce}\n").as_bytes()).unwrap();
 
-        let challenge = read_message(&mut stream);
+        let challenge = read_message(&mut stream, MAX_GREETING);
         assert!(std::str::from_utf8(&challenge).unwrap().starts_with(CHALLENGE));
 
         // Replay stale proof
         stream.write_all(format!("{AUTH}{replayed_proof}\n").as_bytes()).unwrap();
 
-        let reply = read_message(&mut stream);
+        let reply = read_message(&mut stream, MAX_GREETING);
         assert!(std::str::from_utf8(&reply).unwrap().starts_with(RUNNING));
         assert_eq!(next(&rx), Request::Show, "replayed auth proof must not authorize Replace");
     }
@@ -602,7 +648,7 @@ mod tests {
         let (tx, rx) = channel();
         let reader = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            tx.send(read_message(&mut stream)).unwrap();
+            tx.send(read_message(&mut stream, MAX_GREETING)).unwrap();
         });
         let mut stream = TcpStream::connect(addr).unwrap();
         let writer = std::thread::spawn(move || {
@@ -623,9 +669,9 @@ mod tests {
     #[test]
     fn the_same_or_an_older_start_shows_the_running_launcher() {
         let (addr, rx) = primary("0.1.2");
-        assert_eq!(ask(addr, Some(&v("0.1.2")), Some(TOK)).ok(), Some(Answer::Defer));
+        assert_eq!(ask(addr, Some(&v("0.1.2")), Some(TOK), None).ok(), Some(Answer::Defer));
         assert_eq!(next(&rx), Request::Show);
-        assert_eq!(ask(addr, Some(&v("0.1.0")), Some(TOK)).ok(), Some(Answer::Defer));
+        assert_eq!(ask(addr, Some(&v("0.1.0")), Some(TOK), None).ok(), Some(Answer::Defer));
         assert_eq!(next(&rx), Request::Show);
     }
 
@@ -649,7 +695,7 @@ mod tests {
                 }
             }
         });
-        assert_eq!(ask(addr, Some(&v("0.1.4")), Some(TOK)).ok(), Some(Answer::Legacy));
+        assert_eq!(ask(addr, Some(&v("0.1.4")), Some(TOK), None).ok(), Some(Answer::Legacy));
         let _ = old.join();
     }
 
@@ -660,7 +706,7 @@ mod tests {
         let old = std::thread::spawn(move || {
             for _ in 0..2 {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let msg = read_message(&mut s);
+                    let msg = read_message(&mut s, MAX_GREETING);
                     if let Some(ver) = std::str::from_utf8(&msg).ok().and_then(|m| m.strip_prefix(HELLO)).and_then(version::parse)
                         && version::is_newer(&ver, &v("0.6.1"))
                     {
@@ -669,7 +715,7 @@ mod tests {
                 }
             }
         });
-        assert_eq!(ask(addr, Some(&v("0.6.2")), Some(TOK)).ok(), Some(Answer::TakeOver { proven: false }));
+        assert_eq!(ask(addr, Some(&v("0.6.2")), Some(TOK), None).ok(), Some(Answer::TakeOver { proven: false }));
         let _ = old.join();
     }
 
@@ -720,7 +766,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let imposter = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let _ = read_message(&mut s);
+            let _ = read_message(&mut s, MAX_GREETING);
             let _ = s.write_all(b"artcraft-launcher:running 9.9.9\n");
         });
         assert!(!holder_proves_itself(addr, Some(&v("0.1.2")), Some(TOK)));
@@ -735,7 +781,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let old = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let hello = String::from_utf8(read_message(&mut s)).unwrap();
+            let hello = String::from_utf8(read_message(&mut s, MAX_GREETING)).unwrap();
             let mut parts = hello.strip_prefix(HELLO).unwrap().split_whitespace();
             let theirs = v(parts.next().unwrap());
             let Some(client_nonce) = parts.next().filter(|_| version::is_newer(&theirs, &v("0.1.0"))) else {
@@ -745,7 +791,7 @@ mod tests {
             let server_nonce = fresh_secret().unwrap();
             let proof = compute_proof("server", TOK, client_nonce, &server_nonce);
             s.write_all(format!("{CHALLENGE}{server_nonce} {proof}\n").as_bytes()).unwrap();
-            let auth = read_message(&mut s);
+            let auth = read_message(&mut s, MAX_GREETING);
             let _ = s.write_all(b"artcraft-launcher:running 0.1.0\n");
             auth
         });
@@ -761,10 +807,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let imposter = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let _ = read_message(&mut s);
+            let _ = read_message(&mut s, MAX_GREETING);
             let _ = s.write_all(b"artcraft-launcher:running 9.9.9\n");
         });
-        assert_eq!(ask(addr, Some(&v("0.1.2")), Some(TOK)).ok(), Some(Answer::Unrelated));
+        assert_eq!(ask(addr, Some(&v("0.1.2")), Some(TOK), None).ok(), Some(Answer::Unrelated));
         imposter.join().unwrap();
     }
 
@@ -776,13 +822,13 @@ mod tests {
         let nonce = fresh_secret().unwrap();
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.write_all(format!("{HELLO}0.1.2 {nonce}\n").as_bytes()).unwrap();
-        let challenge = read_message(&mut stream);
+        let challenge = read_message(&mut stream, MAX_GREETING);
         let rest = std::str::from_utf8(&challenge).unwrap().strip_prefix(CHALLENGE).unwrap().to_string();
         let mut parts = rest.split_whitespace();
         let (server_nonce, server_proof) = (parts.next().unwrap(), parts.next().unwrap());
         assert_eq!(server_proof, compute_proof("server", TOK, &nonce, server_nonce));
         stream.write_all(format!("{AUTH}{}\n", compute_proof("client", TOK, &nonce, server_nonce)).as_bytes()).unwrap();
-        assert!(std::str::from_utf8(&read_message(&mut stream)).unwrap().starts_with(RUNNING));
+        assert!(std::str::from_utf8(&read_message(&mut stream, MAX_GREETING)).unwrap().starts_with(RUNNING));
         assert_eq!(next(&rx), Request::Show, "a same-version start must never replace the running one");
     }
 
@@ -803,5 +849,68 @@ mod tests {
         assert_eq!(port_for(false), PORT);
         assert_eq!(port_for(true), WSL_PORT);
         assert_ne!(port_for(true), port_for(false));
+    }
+
+    /// A start given a cloud-file link passes it on to a proven running launcher of its own
+    /// version or newer, which opens it.
+    #[test]
+    fn a_start_that_steps_aside_passes_its_link_on() {
+        for start in ["0.1.2", "0.1.0"] {
+            let (addr, rx) = primary("0.1.2");
+            assert_eq!(ask(addr, Some(&v(start)), Some(TOK), Some(LINK)).ok(), Some(Answer::Defer));
+            assert_eq!(next(&rx), Request::Open(LINK.to_string()));
+        }
+        // Without a link it only shows the window, as before.
+        let (addr, rx) = primary("0.1.2");
+        assert_eq!(ask(addr, Some(&v("0.1.2")), Some(TOK), None).ok(), Some(Answer::Defer));
+        assert_eq!(next(&rx), Request::Show);
+    }
+
+    /// A newer start takes over and keeps its link to open itself: the old one is only asked to quit.
+    #[test]
+    fn a_start_that_takes_over_keeps_its_link() {
+        let (addr, rx) = primary("0.1.0");
+        assert_eq!(ask(addr, Some(&v("0.1.2")), Some(TOK), Some(LINK)).ok(), Some(Answer::TakeOver { proven: true }));
+        assert_eq!(next(&rx), Request::Replace);
+    }
+
+    /// Only a newcomer that answered the challenge with this account's token can make the running
+    /// launcher open a file: a wrong proof, no proof, or an `open` line on its own only show the
+    /// window at most.
+    #[test]
+    fn an_open_without_the_proof_is_refused() {
+        let open_line = format!("{OPEN}{LINK}\n");
+        // A wrong proof, then the open line.
+        let (addr, rx) = primary("0.1.2");
+        let nonce = fresh_secret().unwrap();
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(format!("{HELLO}0.1.2 {nonce}\n").as_bytes()).unwrap();
+        assert!(std::str::from_utf8(&read_message(&mut stream, MAX_GREETING)).unwrap().starts_with(CHALLENGE));
+        stream.write_all(format!("{AUTH}{}\n{open_line}", "0".repeat(64)).as_bytes()).unwrap();
+        let _ = read_message(&mut stream, MAX_GREETING);
+        assert_eq!(next(&rx), Request::Show, "a wrong proof must not open anything");
+
+        // A greeting without a nonce, which gets no challenge, then the open line.
+        let (addr, rx) = primary("0.1.2");
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(format!("{HELLO}0.1.2\n{open_line}").as_bytes()).unwrap();
+        let _ = read_message(&mut stream, MAX_GREETING);
+        assert_eq!(next(&rx), Request::Show, "an unproven greeting must not open anything");
+
+        // The open line as the whole message is no request at all.
+        let (addr, rx) = primary("0.1.2");
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(open_line.as_bytes()).unwrap();
+        drop(stream);
+        assert_eq!(ask(addr, Some(&v("0.1.2")), Some(TOK), None).ok(), Some(Answer::Defer));
+        assert_eq!(next(&rx), Request::Show, "a bare open line must not reach the launcher");
+    }
+
+    /// A link that would spill onto another line is not passed on.
+    #[test]
+    fn a_link_with_a_line_break_is_not_passed_on() {
+        let (addr, rx) = primary("0.1.2");
+        assert_eq!(ask(addr, Some(&v("0.1.2")), Some(TOK), Some("udincraft://open?x\nartcraft-launcher:open y")).ok(), Some(Answer::Defer));
+        assert_eq!(next(&rx), Request::Show);
     }
 }
