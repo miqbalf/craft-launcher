@@ -4992,6 +4992,91 @@ fn docx_click_sends_cloud_open_wordcraft() {
     assert_eq!(cloud_sent(&sent).len(), before, "a file no Craft app opens sends nothing");
 }
 
+/// A `udincraft://open?…` link from the browser for `path` on `server`, every value encoded.
+fn browser_link(server: &str, path: &str) -> String {
+    let enc = |s: &str| s.bytes().map(|b| format!("%{b:02X}")).collect::<String>();
+    format!("udincraft://open?server={}&path={}", enc(server), enc(path))
+}
+
+fn open_link(h: &mut Harness<'_, Option<LauncherUi>>, link: &str) {
+    h.state_mut().as_mut().unwrap().open_cloud_link(link);
+    h.run_steps(3);
+}
+
+fn shows(h: &Harness<'_, Option<LauncherUi>>, text: &str) -> bool {
+    h.query_all_by_label_contains(text).next().is_some()
+}
+
+#[test]
+fn a_browser_link_opens_its_file_as_a_click_on_it_would() {
+    let (mut h, sent, inbox) = connected_with(top_folder());
+    open_link(&mut h, &browser_link("https://cloud.example.com", "/Drafts/plan.docx"));
+    assert_eq!(cloud_sent(&sent).last(), Some(&Command::CloudList { path: "/Drafts".into() }), "its folder is listed first");
+    let plan = CloudEntry { writable: false, ..cloud_entry("/Drafts/plan.docx", false) };
+    inbox.borrow_mut().push(Event::CloudListed {
+        path: "/Drafts".into(),
+        entries: Ok(vec![cloud_entry("/Drafts/old.docx", false), plan]),
+        folder_only: false,
+    });
+    h.run_steps(3);
+    // A file this user may not change opens read-only, as from its row.
+    assert_eq!(
+        cloud_sent(&sent).last(),
+        Some(&Command::CloudOpen { path: "/Drafts/plan.docx".into(), app: Some("wordcraft".into()), read_only: true })
+    );
+    h.run_steps(3);
+    assert_eq!(cloud_sent(&sent).iter().filter(|c| matches!(c, Command::CloudOpen { .. })).count(), 1, "it opens once");
+}
+
+#[test]
+fn a_browser_link_waits_for_the_sign_in() {
+    let (mut h, sent, inbox) = cloud_harness();
+    h.run_steps(4);
+    open_link(&mut h, &browser_link("https://cloud.example.com", "/report.docx"));
+    assert!(shows(&h, "Sign in to your cloud to open report.docx."), "the Cloud page asks to sign in");
+    assert!(h.query_by_role_and_label(Role::TextInput, "Server address").is_some(), "the connect form is shown");
+    assert!(cloud_sent(&sent).is_empty(), "{:?}", cloud_sent(&sent));
+    inbox.borrow_mut().push(Event::CloudConnected(cloud_account()));
+    h.run_steps(3);
+    inbox.borrow_mut().push(Event::CloudListed { path: "/".into(), entries: Ok(top_folder()), folder_only: false });
+    h.run_steps(3);
+    assert_eq!(cloud_sent(&sent).last(), Some(&Command::CloudOpen { path: "/report.docx".into(), app: Some("wordcraft".into()), read_only: false }));
+}
+
+#[test]
+fn a_browser_link_for_another_server_opens_nothing() {
+    let (mut h, sent, _) = connected_with(top_folder());
+    let before = cloud_sent(&sent).len();
+    open_link(&mut h, &browser_link("https://other.example.com", "/report.docx"));
+    assert!(shows(&h, "report.docx is on other.example.com, not on the server you're connected to."), "it says why");
+    assert_eq!(cloud_sent(&sent).len(), before, "{:?}", cloud_sent(&sent));
+}
+
+#[test]
+fn a_browser_link_no_craft_app_opens_is_refused() {
+    let (mut h, sent, _) = connected_with(top_folder());
+    let before = cloud_sent(&sent).len();
+    open_link(&mut h, &browser_link("https://cloud.example.com", "/photo.jpg"));
+    assert!(shows(&h, "No Craft app opens this kind of file yet."));
+    open_link(&mut h, &browser_link("https://cloud.example.com", "/Drafts/../report.docx"));
+    assert!(shows(&h, "This link can't be opened."));
+    assert_eq!(cloud_sent(&sent).len(), before, "{:?}", cloud_sent(&sent));
+}
+
+#[test]
+fn a_browser_link_to_a_missing_file_says_so() {
+    let (mut h, sent, inbox) = connected_with(top_folder());
+    open_link(&mut h, &browser_link("https://cloud.example.com", "/Drafts/gone.xlsx"));
+    inbox.borrow_mut().push(Event::CloudListed {
+        path: "/Drafts".into(),
+        entries: Ok(vec![cloud_entry("/Drafts/old.docx", false)]),
+        folder_only: false,
+    });
+    h.run_steps(3);
+    assert!(shows(&h, "gone.xlsx wasn't found in your cloud."));
+    assert!(!cloud_sent(&sent).iter().any(|c| matches!(c, Command::CloudOpen { .. })));
+}
+
 #[test]
 fn conflict_status_opens_dialog_with_keep_both_focused() {
     let (mut h, sent, inbox) = connected_with(top_folder());

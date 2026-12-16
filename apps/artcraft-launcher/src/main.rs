@@ -91,8 +91,11 @@ fn main() -> ExitCode {
     // Detect Discord protocol handler in the background without blocking startup.
     artcraft_launcher_native::process::ensure_discord_detection_started();
 
+    // A cloud file the browser asked for (`udincraft://open?…`): passed on to a launcher that is
+    // already running, or opened by this one once its Cloud account is ready.
+    let open_link = cloud_link(&args);
     let wake: Wake = Arc::new(OnceLock::new());
-    let starts = match single_instance::claim(wake.clone()) {
+    let starts = match single_instance::claim(wake.clone(), open_link) {
         Instance::Secondary => return ExitCode::SUCCESS,
         Instance::Primary(rx) => rx,
     };
@@ -135,6 +138,9 @@ fn main() -> ExitCode {
 
     let backend_waker = waker.clone();
     let mut launcher = Launcher::new(Box::new(NativeBackend::new(move || backend_waker.wake())), starts, settings_path.clone());
+    if let Some(link) = open_link {
+        launcher.ui.open_cloud_link(link);
+    }
     #[cfg(target_os = "linux")]
     {
         let theme_waker = waker.clone();
@@ -760,6 +766,15 @@ impl Host for DesktopHost {
     }
 }
 
+/// The first `udincraft://open?…` argument: a cloud file the browser asked the launcher to open.
+/// Other `udincraft://` links are not the launcher's and are ignored.
+fn cloud_link(args: &[String]) -> Option<&str> {
+    args.iter().map(String::as_str).find(|a| {
+        a.get(..artcraft_launcher_core::cloud::OPEN_LINK_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(artcraft_launcher_core::cloud::OPEN_LINK_PREFIX))
+    })
+}
+
 /// Everything that outlives a window: the UI state and its backend, the tray icon, and the work
 /// that goes on with or without a window.
 struct Launcher {
@@ -867,6 +882,11 @@ impl Launcher {
             // A newer launcher is starting and takes over once this one has quit.
             requests.push(Request::Quit);
         } else if !starts.is_empty() {
+            for start in &starts {
+                if let single_instance::Request::Open(link) = start {
+                    self.ui.open_cloud_link(link);
+                }
+            }
             requests.push(Request::Show);
         }
         let actions = self.tray.as_ref().map(tray::Tray::actions).unwrap_or_default();
@@ -1361,6 +1381,15 @@ mod tests {
         let (mut launcher, show, _) = launcher();
         let (_wake, woken) = sync_channel(1);
         assert!(show.send(single_instance::Request::Show).is_ok());
+        assert!(launcher.wait_in_tray(&woken));
+    }
+
+    #[test]
+    fn with_no_window_a_forwarded_link_opens_one() {
+        let (mut launcher, show, _) = launcher();
+        let (_wake, woken) = sync_channel(1);
+        let link = "udincraft://open?server=https%3A%2F%2Fcloud&path=%2Fa.docx".to_string();
+        assert!(show.send(single_instance::Request::Open(link)).is_ok());
         assert!(launcher.wait_in_tray(&woken));
     }
 

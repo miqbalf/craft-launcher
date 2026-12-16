@@ -642,6 +642,8 @@ impl LauncherUi {
         for event in self.backend.poll() {
             changed |= self.handle(event);
         }
+        // After the events: an account or a listing that just came may let a browser link open.
+        self.drive_cloud_link();
         if changed {
             self.announce_updates(host);
             if self.settings.auto_update {
