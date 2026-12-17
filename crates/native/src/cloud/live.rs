@@ -733,9 +733,24 @@ impl<S: TokenStore + Send + Sync + 'static, H: Http + Clone + Send + 'static> Cl
             if book.live[i].account == account
                 && let Some(reason) = fallback_reason(&book.live[i].session_file)
             {
-                let l = book.live.remove(i);
-                self.live_to_checkout(book, l, dav, &reason);
-                continue;
+                if refused_by_another_build(&reason) {
+                    // An app from before it stayed read-only on this refusal: others edit the
+                    // file live with another build right now, so its copy is stale. No check-out
+                    // and no upload: the session stays live, and a copy the app saved is kept on
+                    // this computer when it quits ([`Self::end_live`]).
+                    let l = &mut book.live[i];
+                    log::warn!("a live app fell back because the room edits with another build; its copy is not uploaded");
+                    if let Err(e) = std::fs::remove_file(fallback_file(&l.session_file))
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        log::warn!("couldn't remove a live fallback signal ({e})");
+                    }
+                    self.status(&l.path, SyncStatus::Live, Some(NEWER_BUILD.to_string()));
+                } else {
+                    let l = book.live.remove(i);
+                    self.live_to_checkout(book, l, dav, &reason);
+                    continue;
+                }
             }
             if book.live[i].process.exited() {
                 let ended = book.live.remove(i);
@@ -943,6 +958,23 @@ impl<S: TokenStore + Send + Sync + 'static, H: Http + Clone + Send + 'static> Cl
 /// The ETag a check-out carries when no version of the server's file is known to match its copy:
 /// no server gives it, so a save meets a 412 and the user chooses.
 const UNKNOWN_ETAG: &str = "craft-launcher-no-known-version";
+/// Said when an app fell back because the room edits with another build of it (below).
+const NEWER_BUILD: &str =
+    "This file is being edited live with a newer version. Update udinCraft, then reopen the file. Changes saved in the app stay on this computer.";
+
+/// The relay's words (collab-craft `Refusal::Schema`, `Build`, `Update`, all code `schema`) for a
+/// join refused because the room edits with another build. Apps from before they stayed read-only
+/// on that refusal wrote them as their fallback reason (WordCraft, GridCraft; DeckCraft and
+/// PdfCraft wrote a reason of their own that doesn't say which refusal it was).
+const ANOTHER_BUILD: &[&str] = &["being edited live by another app or version", "this page is out of date", "changed with a newer udincraft"];
+
+/// Whether a fallback reason is the relay refusing the join because the room edits with another
+/// build: then the app's copy is stale next to a live room, and is never uploaded.
+fn refused_by_another_build(reason: &str) -> bool {
+    let reason = reason.to_lowercase();
+    ANOTHER_BUILD.iter().any(|words| reason.contains(words))
+}
+
 /// Longest fallback reason shown.
 const MAX_REASON: usize = 200;
 
@@ -1020,6 +1052,22 @@ pub(super) fn unavailable_note(why: &str, tell: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_relay_refusal_of_another_build_is_known_and_no_other_reason_is() {
+        for reason in [
+            "this file is being edited live by another app or version (wordcraft/2_x3); reopen it once that session has ended",
+            "this page is out of date: live editing of this file runs on another version of this app (gridcraft/1_r4_g1). Reload the page",
+            "This file was changed with a newer udinCraft. Update udinCraft to edit it live",
+        ] {
+            assert!(refused_by_another_build(reason), "{reason}");
+        }
+        for reason in
+            ["the relay refused the ticket", "the live relay could not be reached", "The relay refused the live session", "base checksum mismatch"]
+        {
+            assert!(!refused_by_another_build(reason), "{reason}");
+        }
+    }
 
     #[test]
     fn base64_matches_rfc_4648_vectors() {

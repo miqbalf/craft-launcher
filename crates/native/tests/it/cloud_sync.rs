@@ -1996,6 +1996,34 @@ fn an_app_that_falls_back_gets_a_check_out_and_its_saves_upload() {
     assert!(rig.dav.held_lock(FILE).is_none());
 }
 
+// An app from before the fix fell back when the relay refused it because the room edits with
+// another build: others are editing the file live right now, so its copy is stale. The launcher
+// must not turn that into a check-out that uploads the copy next to the live room.
+#[test]
+fn a_fallback_because_the_room_edits_with_another_build_stays_live_and_uploads_nothing() {
+    let dav = Dav::with_file(FILE, b"remote v1");
+    dav.offer_live(RELAY);
+    let rig = rig(dav);
+    let app = rig.open_live(FILE);
+    rig.settle();
+    signal_fallback(
+        &app,
+        r#"{"v":1,"reason":"this file is being edited live by another app or version (wordcraft/2_x9); reopen it once that session has ended"}"#,
+    );
+    rig.service.tick();
+    assert_eq!(rig.status(FILE), Some(SyncStatus::Live), "still the live session, not a check-out");
+    let detail = rig.last_detail(FILE).unwrap_or_default();
+    assert!(detail.contains("newer version") && detail.contains("Update udinCraft"), "{detail}");
+    assert!(rig.dav.live_server().released.is_empty(), "the room is not given up");
+    assert!(rig.dav.held_lock(FILE).is_none(), "not checked out");
+    rig.save(&app.file, b"edited locally");
+    rig.settle();
+    rig.service.tick();
+    assert_eq!(rig.dav.remote(FILE).unwrap(), b"remote v1", "the stale copy is not uploaded");
+    assert!(rig.dav.puts().is_empty(), "nothing uploaded");
+    assert_eq!(rig.status(FILE), Some(SyncStatus::Live));
+}
+
 #[test]
 fn a_fallback_never_overwrites_changes_others_made_live() {
     // Others edited live meanwhile: the server's file is no longer what the app started from.
